@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import os
 from .home import HOME_VIEW
 
 from slack_bolt.async_app import AsyncApp
@@ -440,4 +441,253 @@ async def handle_home_opened(event, client, logger):
             view=HOME_VIEW
     )
     logger.info("Home tab published!")
-       
+
+
+async def resolve_slack_user(client, username):
+    username = username.lstrip("@").strip().casefold()
+
+    channel_id = os.getenv("KUDOS_CHANNEL_ID")
+
+    if not channel_id:
+        raise ValueError("KUDOS_CHANNEL_ID is not configured")
+
+    cursor = None
+    matches = []
+
+    logger = logging.getLogger(__name__)
+
+    logger.info(
+        "KUDOS: Looking up username %s in channel %s",
+        username,
+        channel_id
+    )
+
+    while True:
+        result = await client.conversations_members(
+            channel=channel_id,
+            limit=200,
+            cursor=cursor
+        )
+
+        member_ids = result.get("members", [])
+
+        logger.info(
+            "KUDOS: Retrieved %s channel members",
+            len(member_ids)
+        )
+
+        for user_id in member_ids:
+            user_result = await client.users_info(user=user_id)
+            user = user_result["user"]
+
+            if user.get("deleted") or user.get("is_bot"):
+                continue
+
+            profile = user.get("profile") or {}
+
+            possible_names = {
+                user.get("name", ""),
+                profile.get("display_name", ""),
+                profile.get("real_name", ""),
+                user.get("real_name", ""),
+            }
+
+            if username in {
+                name.casefold()
+                for name in possible_names
+                if name
+            }:
+                matches.append(user_id)
+
+        cursor = (
+            result.get("response_metadata", {}).get("next_cursor")
+        )
+
+        if not cursor:
+            break
+
+    matches = list(set(matches))
+
+    if len(matches) == 1:
+        logger.info("KUDOS: Found user ID: %s", matches[0])
+        return matches[0]
+
+    if len(matches) > 1:
+        logger.warning(
+            "KUDOS: Multiple users matched: %s",
+            username
+        )
+        return None
+
+    logger.warning(
+        "KUDOS: User not found in the designated channel: %s",
+        username
+    )
+
+    return None
+
+
+@app.command("/kudos")
+async def give_kudos(ack, body, client, respond, logger):
+
+    await ack()
+
+    text = (body.get("text") or "").strip()
+    giver = body["user_id"]
+
+    logger.info("KUDOS: Command received: %r", text)
+
+    match = re.match(
+        r"^(?:<@([A-Z0-9]+)(?:\|[^>]+)?>|@([A-Za-z0-9._-]+))\s+(.+)$",
+        text,
+        re.DOTALL
+    )
+
+    if not match:
+        await respond(
+            "Usage: `/kudos @username reason`\n"
+            "Example: `/kudos @alex Helped me with a project`"
+        )
+        return
+
+    recipient = match.group(1)
+    reason = match.group(3).strip()
+
+    if not recipient:
+        try:
+            recipient = await resolve_slack_user(
+                client,
+                match.group(2)
+            )
+
+        except SlackApiError as exc:
+            logger.exception("KUDOS: Username lookup failed")
+
+            await respond(
+                "I couldn't look up that username. "
+                "Please check the bot's permissions."
+            )
+            return
+
+        except Exception:
+            logger.exception("KUDOS: Unexpected username lookup error")
+
+            await respond(
+                "Something went wrong while looking up that username. "
+                "Check the bot logs."
+            )
+            return
+
+    if not recipient:
+        await respond(
+            "I couldn't find that user in the designated kudos channel, "
+            "or multiple users matched. Please check the username."
+        )
+        return
+
+    if not reason:
+        await respond("Please include a reason for giving kudos.")
+        return
+
+    if recipient == giver:
+        await respond("You cannot give kudos to yourself!")
+        return
+
+    saved = False
+
+    try:
+        logger.info("KUDOS: Opening DM with %s", recipient)
+
+        dm = await client.conversations_open(
+            users=recipient
+        )
+
+        dm_channel = dm["channel"]["id"]
+
+        logger.info("KUDOS: DM channel opened: %s", dm_channel)
+
+        logger.info("KUDOS: Saving to database")
+
+        async with s.pool().acquire() as db:
+            async with db.transaction():
+
+                await db.execute(
+                    """
+                    INSERT INTO kudos (
+                        recipient_slack_id,
+                        giver_slack_id,
+                        reason
+                    )
+                    VALUES ($1, $2, $3)
+                    """,
+                    recipient,
+                    giver,
+                    reason
+                )
+
+                total = await db.fetchval(
+                    """
+                    SELECT COUNT(*)
+                    FROM kudos
+                    WHERE recipient_slack_id = $1
+                    """,
+                    recipient
+                )
+
+        saved = True
+
+        logger.info(
+            "KUDOS: Database insertion successful. Total: %s",
+            total
+        )
+
+        logger.info("KUDOS: Sending DM")
+
+        await client.chat_postMessage(
+            channel=dm_channel,
+            text=(
+                "🎉 *You've received kudos!*\n\n"
+                f"*From:* <@{giver}>\n"
+                f"*Reason:* {reason}\n\n"
+                f"⭐ *Your total kudos: {total}*"
+            )
+        )
+
+        logger.info("KUDOS: DM successfully sent")
+
+        await respond(
+            f"🎉 Kudos given to <@{recipient}>! "
+            f"They now have {total} points."
+        )
+
+        logger.info("KUDOS: Command completed successfully")
+
+    except SlackApiError as exc:
+        error = exc.response.get("error", "unknown_error")
+
+        logger.exception("KUDOS: Slack API error: %s", error)
+
+        if saved:
+            await respond(
+                "Your kudos was saved, but I couldn't send the DM. "
+                "Please check the bot's permissions."
+            )
+        else:
+            await respond(
+                f"Slack API error: `{error}`. "
+                "No kudos was recorded."
+            )
+
+    except Exception:
+        logger.exception("KUDOS: Unexpected error")
+
+        if saved:
+            await respond(
+                "Your kudos was saved, but something went wrong "
+                "while sending the notification."
+            )
+        else:
+            await respond(
+                "Something went wrong while processing kudos. "
+                "No kudos was recorded. Check the bot logs."
+            )

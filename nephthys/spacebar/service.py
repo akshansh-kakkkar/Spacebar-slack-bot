@@ -257,6 +257,13 @@ def transition(state, owner, action, actor, target=None):
     return ("IN_PROGRESS" if owner else "OPEN"), owner
 
 
+def resolution_text(actor):
+    return (
+        f"<@{actor}> has marked this as resolved. "
+        "Still need help? Reply here or click Re-open thread and a helper will follow up."
+    )
+
+
 async def change(tid, key, actor, action, arg="", *, expected=None):
     async with pool().acquire() as db, db.transaction():
         t = await db.fetchrow(query + "WHERE t.id=$1 FOR UPDATE OF t", tid)
@@ -282,10 +289,10 @@ async def change(tid, key, actor, action, arg="", *, expected=None):
             "reply": arg,
             "human": "The participant requested a human reply. Please respond in the public thread.",
             "reopen": "Reopened. A helper can continue here.",
-            "participant": "Reopened. A helper can continue here."
-            if reopened
-            else None,
-            "resolve": "Resolved. Reply here if you still need help.",
+            "participant": (
+                "Reopened. A helper can continue here." if reopened else None
+            ),
+            "resolve": resolution_text(actor),
             "followup": "Do you still need help? Reply here to let us know.",
             "remind": "This question still needs a response.",
             "escalate": "Escalated for helper attention.",
@@ -293,18 +300,14 @@ async def change(tid, key, actor, action, arg="", *, expected=None):
         owner_id = (
             t["assignedToId"]
             if owner == t["owner"]
-            else await user(db, owner)
-            if owner
-            else None
+            else await user(db, owner) if owner else None
         )
         actor_id = None
         if actor and (reopened or state in terminal):
             actor_id = (
                 t["openedById"]
                 if actor == t["author"]
-                else owner_id
-                if actor == owner
-                else await user(db, actor)
+                else owner_id if actor == owner else await user(db, actor)
             )
         await db.execute(
             """WITH changed AS (UPDATE "Ticket" SET status=$2::ticket_status,"assignedToId"=$3,
@@ -513,9 +516,9 @@ async def sync_if_needed(tid, t):
 async def sync_reaction(t):
     resolved = t["status"] == "CLOSED"
     add, remove = (
-        ("white_check_mark", "hourglass_flowing_sand")
+        ("white_check_mark", "cat-think")
         if resolved
-        else ("hourglass_flowing_sand", "white_check_mark")
+        else ("cat-think", "white_check_mark")
     )
 
     async def react(method, name, expected):
@@ -534,10 +537,21 @@ async def sync_reaction(t):
     if all(
         await asyncio.gather(
             react(client.reactions_add, add, "already_reacted"),
+            # Clear the previous status icon on older tickets.
+            react(client.reactions_remove, "hourglass_flowing_sand", "no_reaction"),
             react(client.reactions_remove, remove, "no_reaction"),
         )
     ):
         remember(_reactions, t["id"], resolved)
+
+
+def has_faq_link(action):
+    return (
+        action == "create"
+        and configured_faq.startswith("https://")
+        and not any(c.isspace() for c in configured_faq)
+        and len(configured_faq) <= 2000
+    )
 
 
 def public_blocks(e):
@@ -546,12 +560,7 @@ def public_blocks(e):
     if action not in ("create", "resolve", "reopen", "ai"):
         return None
     blocks = [section(text)]
-    if (
-        action == "create"
-        and configured_faq.startswith("https://")
-        and not any(c.isspace() for c in configured_faq)
-        and len(configured_faq) <= 2000
-    ):
+    if has_faq_link(action):
         blocks = [
             section(text.split("\n\nSpacebar FAQ:")[0]),
             {
@@ -563,12 +572,17 @@ def public_blocks(e):
             },
         ]
     choices = (
-        [("reopen", "Reopen ticket")]
+        [("reopen", "Re-open thread")]
         if action == "resolve"
         else [("resolve", "Resolve")]
     )
     if action == "resolve":
-        blocks = [section(f"✅ Resolved · Spacebar ticket #{e['ticket']}")]
+        blocks = [
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": text, "verbatim": True},
+            }
+        ]
     if action == "ai":
         choices.append(("human", "I still need help"))
     blocks.append(
@@ -615,26 +629,10 @@ async def refresh_public_controls(db, e):
     updated = False
     for row in rows:
         original = json.loads(row["body"])
-        closed = e["status"] == "CLOSED"
         text = original["text"]
-        if row["action"] == "ai":
-            blocks = public_blocks(
-                {"ticket": e["ticket"], "action": "ai", "outbound": text}
-            )
-            if closed:
-                blocks = [
-                    section(text.removesuffix("\n\nDid that resolve your question?")),
-                    section("✅ Resolved"),
-                ]
-        elif closed:
-            text = f"✅ Resolved · Spacebar ticket #{e['ticket']}"
-            blocks = public_blocks(
-                {"ticket": e["ticket"], "action": "resolve", "outbound": text}
-            )
-        else:
-            blocks = public_blocks(
-                {"ticket": e["ticket"], "action": "create", "outbound": text}
-            )
+        blocks = public_blocks(
+            {"ticket": e["ticket"], "action": row["action"], "outbound": text}
+        )
         try:
             await client.chat_update(
                 channel=public, ts=original["ts"], text=text, blocks=blocks
@@ -652,11 +650,12 @@ async def send_outbound(db, e):
     internal = action in ("remind", "escalate", "human")
     if action == "participant":
         action = "reopen"
+    # Older queued resolutions can contain a ticket number Slack parses as a channel.
+    if action == "resolve":
+        e = {**e, "outbound": resolution_text(e["actor"])}
     data = {"text": e["outbound"], "blocks": public_blocks({**e, "action": action})}
-    if action in ("resolve", "reopen"):
-        if await refresh_public_controls(db, e):
-            return
-        # Compatibility with older tickets where only the status post was tracked.
+    # Each resolution belongs at the end of the thread. Only reuse it on reopen.
+    if action == "reopen":
         existing = await db.fetchval(
             'SELECT ts FROM "BotMessage" WHERE "ticketId"=$1 AND "channelId"=$2 ORDER BY id DESC LIMIT 1',
             e["ticket"],
@@ -669,6 +668,9 @@ async def send_outbound(db, e):
             except SlackApiError as exc:
                 if exc.response.get("error") != "message_not_found":
                     raise
+        # Older tickets may have been closed by editing the acknowledgment.
+        if await refresh_public_controls(db, e):
+            return
     if action == "reply":
         identity = await reply_identity(e["actor"])
         if identity:
@@ -684,12 +686,13 @@ async def send_outbound(db, e):
                     },
                 }
             ]
+    preview = has_faq_link(action)
     result = await client.chat_postMessage(
         channel=private if internal else public,
         thread_ts=e["ticketTs"] if internal else e["msgTs"],
         mrkdwn=False,
-        unfurl_links=False,
-        unfurl_media=False,
+        unfurl_links=preview,
+        unfurl_media=preview,
         **data,
     )
     if action in ("create", "ai"):
